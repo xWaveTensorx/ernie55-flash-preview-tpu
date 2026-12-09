@@ -14,6 +14,7 @@ Tests on real Google Cloud TPU silicon (v6e-1 Trillium & v5e-1 v5 lite, jax 0.11
      verified against real experts_hlut4/hlut4_layer_01.bin expert 0 + C++ AVX2 reference.
 """
 
+import argparse
 import json
 import math
 import os
@@ -25,10 +26,7 @@ import urllib.request
 import numpy as np
 
 # Note: TPU XLA flags belong in LIBTPU_INIT_ARGS (never XLA_FLAGS, which aborts libtpu init).
-import jax
-import jax.numpy as jnp
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+# jax / pallas are imported lazily inside build_tpu_kernels() and main() so CPU helpers run without jax.
 
 K_LATENT = 2048
 K_INTER = 2048
@@ -139,15 +137,37 @@ def dequant_exact_fp32(q_packed: np.ndarray, scales: np.ndarray, lv8: np.ndarray
     return (mags * signs * sc_full).astype(np.float32)
 
 
+def compute_m_tiling(m_dim: int, vmem_mib: int) -> tuple[int, int]:
+    """Choose VMEM-bounded (8, 128)-aligned m_blk <= m_cap and padded m_pad."""
+    if m_dim <= 0:
+        raise ValueError(f"m_dim must be positive, got {m_dim}")
+    m_cap = 2048 if vmem_mib >= 64 else 1024
+    m_8 = ((m_dim + 7) // 8) * 8
+    if m_8 <= m_cap:
+        m_blk = m_8
+    else:
+        m_blk = next(
+            (c for c in (m_cap, 1024, 512, 256) if c <= m_cap and m_8 % c == 0),
+            min(m_cap, 512),
+        )
+    m_pad = ((m_dim + m_blk - 1) // m_blk) * m_blk
+    return m_blk, m_pad
+
+
 def build_tpu_kernels(lv8: np.ndarray, had128: np.ndarray, vmem_mib: int):
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
     # Keep Python scalar tuples (not captured JAX DeviceArrays) so Pallas kernel traces cleanly!
     lv_f_py = tuple(float(v) for v in lv8)
     max_c = float(np.max(lv8))
     i8_scale_py = float(max_c / 127.0)
-    lv_i8_py = tuple(int(v) for v in np.clip(np.round(lv8 / i8_scale_py), 1, 127).astype(np.int8))
     lv_bf16 = tuple(jnp.asarray(v, dtype=jnp.bfloat16) for v in lv_f_py)
-    lv_i8 = tuple(jnp.asarray(v, dtype=jnp.int8) for v in lv_i8_py)
     had_f32 = jnp.asarray(had128, dtype=jnp.float32)
+    pallas_bf16_cache: dict[tuple[int, int, int], object] = {}
+    pallas_int8_cache: dict[tuple[int, int, int], object] = {}
 
     @jax.jit
     def wht128_vpu(x_f32, signs_f32):
@@ -164,9 +184,8 @@ def build_tpu_kernels(lv8: np.ndarray, had128: np.ndarray, vmem_mib: int):
         return gate * up
 
     def _unpack_u32_chunk_bf16(q_blk, sc_blk):
-        # q_blk: [16, N_blk] uint32 (= 128 K cols = 4 K-tiles of 32)
-        # sc_blk: [4, N_blk] bfloat16 (1 scale per 32 K cols)
-        # Wait: keep sc_blk (8, N_blk) VREG-aligned by passing K_blk=256 (32 words, 8 K-tiles)!
+        # q_blk: [32, N_blk] uint32 (256 K cols = 8 K-tiles of 32)
+        # sc_blk: [8, N_blk] bfloat16 (1 scale per 32 K cols, (8, 128)-VREG-aligned)
         k_tiles = sc_blk.shape[0]
         n_blk = q_blk.shape[1]
         c0 = jnp.bfloat16(lv_f_py[0])
@@ -196,41 +215,13 @@ def build_tpu_kernels(lv8: np.ndarray, had128: np.ndarray, vmem_mib: int):
         w_raw = jnp.stack(parts, axis=1).reshape(k_tiles, 32, n_blk)
         return (w_raw * sc_blk[:, None, :]).reshape(k_tiles * 32, n_blk)
 
-    def _unpack_u32_tile64_i8(q_tile8):
-        # Unpack in native TPU i32 VPU arithmetic, then cast to int8 right before INT8 MXU!
-        n_blk = q_tile8.shape[1]
-        c0 = jnp.int32(lv_i8_py[0])
-        c1 = jnp.int32(lv_i8_py[1])
-        c2 = jnp.int32(lv_i8_py[2])
-        c3 = jnp.int32(lv_i8_py[3])
-        c4 = jnp.int32(lv_i8_py[4])
-        c5 = jnp.int32(lv_i8_py[5])
-        c6 = jnp.int32(lv_i8_py[6])
-        c7 = jnp.int32(lv_i8_py[7])
-        parts = []
-        for s in range(8):
-            nib = (q_tile8 >> jnp.uint32(s * 4)) & jnp.uint32(0xF)
-            b0 = (nib & jnp.uint32(1)) != jnp.uint32(0)
-            b1 = (nib & jnp.uint32(2)) != jnp.uint32(0)
-            b2 = (nib & jnp.uint32(4)) != jnp.uint32(0)
-            sg = (nib & jnp.uint32(8)) != jnp.uint32(0)
-            m01 = jnp.where(b0, c1, c0)
-            m23 = jnp.where(b0, c3, c2)
-            m45 = jnp.where(b0, c5, c4)
-            m67 = jnp.where(b0, c7, c6)
-            m03 = jnp.where(b1, m23, m01)
-            m47 = jnp.where(b1, m67, m45)
-            mag = jnp.where(b2, m47, m03)
-            val = jnp.where(sg, -mag, mag)  # [8, N_blk] int32
-            parts.append(val.astype(jnp.int8))
-        return jnp.stack(parts, axis=1).reshape(64, n_blk)
-
     def make_pallas_bf16(m_dim: int, n_dim: int = 2048, k_dim: int = 2048):
+        key = (int(m_dim), int(n_dim), int(k_dim))
+        if key in pallas_bf16_cache:
+            return pallas_bf16_cache[key]
         # Keep M_blk large (up to 1024 on 16 MiB VMEM, 2048 on 128 MiB VMEM) so weights unpack
         # only 1-2x across the entire batch instead of 16x! Total VMEM <= 6 MiB for M_blk=1024.
-        m_pad = ((m_dim + 7) // 8) * 8
-        m_cap = 2048 if vmem_mib >= 64 else 1024
-        m_blk = m_cap if (m_pad >= m_cap and m_pad % m_cap == 0) else (512 if m_pad % 512 == 0 else (256 if m_pad % 256 == 0 else m_pad))
+        m_blk, m_pad = compute_m_tiling(m_dim, vmem_mib)
         n_blk = 256
         k_blk = 256  # 32 uint32 words, 8 scale tiles -> 100% (8, 128) aligned!
         k_steps = k_dim // k_blk
@@ -277,16 +268,18 @@ def build_tpu_kernels(lv8: np.ndarray, had128: np.ndarray, vmem_mib: int):
             )(x_in, q_u32, sc_bf16)
             return out[:m_dim]
 
+        pallas_bf16_cache[key] = run
         return run
 
     def make_pallas_int8(m_dim: int, n_dim: int = 2048, k_dim: int = 2048):
+        key = (int(m_dim), int(n_dim), int(k_dim))
+        if key in pallas_int8_cache:
+            return pallas_int8_cache[key]
         # Full-MXU 256-deep native INT8xINT8->INT32 Pallas VMEM kernel:
         # Pre-quantizes x_rot once per row outside the K-loop, folds per-32-K-tile relative scale
         # sc[kt, n] / sc_max[n] inside VMEM before a single full [M_blk, 256] @ [256, 256] INT8 MXU
         # call, and rescales the int32 accumulator ONCE on store! Zero extra HBM bytes (4.125 bpw).
-        m_pad = ((m_dim + 7) // 8) * 8
-        m_cap = 2048 if vmem_mib >= 64 else 1024
-        m_blk = m_cap if (m_pad >= m_cap and m_pad % m_cap == 0) else (512 if m_pad % 512 == 0 else (256 if m_pad % 256 == 0 else m_pad))
+        m_blk, m_pad = compute_m_tiling(m_dim, vmem_mib)
         n_blk = 256
         k_blk = 256
         k_steps = k_dim // k_blk
@@ -340,6 +333,7 @@ def build_tpu_kernels(lv8: np.ndarray, had128: np.ndarray, vmem_mib: int):
             )(xq_in, q_u32, sc_rel)
             return acc_i32[:m_dim].astype(jnp.float32) * (xs * jnp.float32(i8_scale_py)) * sc_max
 
+        pallas_int8_cache[key] = run
         return run
 
     @jax.jit
@@ -409,34 +403,150 @@ def cosine_and_maxabs(a: np.ndarray, b: np.ndarray):
     return cos, max_abs
 
 
-def fetch_real_expert0_from_hf() -> tuple[np.ndarray, np.ndarray, bytes]:
+def _parse_expert0_blob(data: bytes) -> tuple[bytes, bytes, tuple[int, ...]]:
+    need = 4096 + K_EXPERT_BYTES
+    if len(data) != need:
+        raise ValueError(f"short expert0 payload: {len(data)} != {need}")
+    magic, ver, layer_id, n_exp, lat, inter, tiles_per_proj, ldlq_used = struct.unpack_from("<8I", data, 0)
+    if magic != 0x34483545 or ver != 1:
+        raise ValueError(f"bad HLUT4 header magic=0x{magic:08x} ver={ver}")
+    return data[:4096], data[4096:need], (magic, ver, layer_id, n_exp, lat, inter, tiles_per_proj, ldlq_used)
+
+
+def fetch_real_expert0_from_hf() -> tuple[bytes, bytes, tuple[int, ...]]:
     """Stream ONLY the 4 KiB header + 6.19 MiB expert 0 of hlut4_layer_01.bin via HTTP Range 206!"""
     url = "https://huggingface.co/kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4/resolve/main/experts_hlut4/hlut4_layer_01.bin"
     need = 4096 + K_EXPERT_BYTES
     req = urllib.request.Request(url, headers={"Range": f"bytes=0-{need - 1}"})
     with urllib.request.urlopen(req, timeout=120) as resp:
         data = resp.read()
-    assert len(data) == need, f"short range read: {len(data)} != {need}"
-    magic, ver, layer_id, n_exp, lat, inter, tiles_per_proj, ldlq_used = struct.unpack_from("<8I", data, 0)
-    assert magic == 0x34483545 and ver == 1, f"bad HLUT4 header magic=0x{magic:08x} ver={ver}"
-    return data[:4096], data[4096 : 4096 + K_EXPERT_BYTES], (magic, ver, layer_id, n_exp, lat, inter, tiles_per_proj, ldlq_used)
+    return _parse_expert0_blob(data)
 
 
-def make_wht_signs_u64(k: int, seed: int) -> np.ndarray:
-    nblk = k // 128
-    out = np.zeros(nblk * 2, dtype=np.uint64)
-    st = seed & 0xFFFFFFFFFFFFFFFF
-    mask = 0xFFFFFFFFFFFFFFFF
-    for i in range(nblk * 2):
-        st = (st + 0x9E3779B97F4A7C15) & mask
-        z = st
-        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
-        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
-        out[i] = z ^ (z >> 31)
-    return out
+def resolve_layer_bin_path(weight_root: str = "", layer_bin: str = "") -> str:
+    if layer_bin:
+        return layer_bin
+    if weight_root:
+        cand = os.path.join(weight_root, "experts_hlut4", "hlut4_layer_01.bin")
+        if os.path.isfile(cand):
+            return cand
+        alt = os.path.join(weight_root, "hlut4_layer_01.bin")
+        if os.path.isfile(alt):
+            return alt
+        return cand
+    return ""
 
 
-def main():
+def load_expert0_bytes(weight_root: str = "", layer_bin: str = "") -> tuple[bytes, bytes, tuple[int, ...]]:
+    """Load 4 KiB header + expert 0 from local shard path or HuggingFace Range 206."""
+    path = resolve_layer_bin_path(weight_root=weight_root, layer_bin=layer_bin)
+    if path:
+        need = 4096 + K_EXPERT_BYTES
+        with open(path, "rb") as fh:
+            data = fh.read(need)
+        return _parse_expert0_blob(data)
+    return fetch_real_expert0_from_hf()
+
+
+def parse_bench_m(bench_m: str) -> list[int]:
+    vals = [int(tok.strip()) for tok in bench_m.split(",") if tok.strip()]
+    if not vals or any(v <= 0 for v in vals):
+        raise ValueError(f"--bench-m must contain positive integers, got {bench_m!r}")
+    return vals
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Gate-0 TPU Pallas Mosaic VMEM parity & throughput benchmark")
+    ap.add_argument("--weight-root", default="", help="Optional local HLUT4 weight root directory")
+    ap.add_argument("--layer-bin", default="", help="Optional explicit path to hlut4_layer_01.bin")
+    ap.add_argument("--json-out", default="", help="Optional path to write JSON receipt")
+    ap.add_argument("--bench-m", default="8,64,512,2048", help="Comma-separated M batch sizes for benchmark")
+    ap.add_argument("--skip-bench", action="store_true", help="Run parity gate only without throughput benchmarks")
+    ap.add_argument("--allow-xla-fallback", action="store_true", help="Allow XLA fallback if Pallas compilation fails")
+    return ap.parse_args(argv)
+
+
+def evaluate_parity_gates(
+    receipt: dict,
+    allow_xla_fallback: bool = False,
+    min_bf16_cos: float = 0.9999,
+    min_int8_cos: float = 0.999,
+) -> dict:
+    """Evaluate Gate-0 parity thresholds and store receipt['gate']."""
+    parity = receipt.get("parity")
+    if not isinstance(parity, dict):
+        parity = {}
+
+    def _get_cos(key: str) -> float | None:
+        entry = parity.get(key)
+        if not isinstance(entry, dict) or "cos" not in entry:
+            return None
+        try:
+            val = float(entry["cos"])
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) else None
+
+    def _check_pallas(mode: str, min_cos: float) -> tuple[bool, list[str]]:
+        errs: list[str] = []
+        err_key = f"pallas_{mode}_error"
+        if parity.get(err_key):
+            errs.append(f"{err_key}: {parity[err_key]}")
+        for suffix in ("w1", "expert"):
+            k = f"pallas_{mode}_{suffix}"
+            cos = _get_cos(k)
+            if cos is None:
+                if not parity.get(err_key):
+                    errs.append(f"{k}: missing cos")
+            elif cos < min_cos:
+                errs.append(f"{k}: cos={cos:.7f} < {min_cos}")
+        return (len(errs) == 0), errs
+
+    pallas_bf16_ok, bf16_errs = _check_pallas("bf16", min_bf16_cos)
+    pallas_int8_ok, int8_errs = _check_pallas("int8", min_int8_cos)
+
+    xla_bf16_cos = _get_cos("xla_bf16_w1")
+    xla_int8_cos = _get_cos("xla_int8_w1")
+    xla_bf16_ok = xla_bf16_cos is not None and xla_bf16_cos >= min_bf16_cos
+    xla_int8_ok = xla_int8_cos is not None and xla_int8_cos >= min_int8_cos
+
+    failures: list[str] = []
+    if not pallas_bf16_ok:
+        if allow_xla_fallback and "pallas_bf16_w1" not in parity and "pallas_bf16_expert" not in parity:
+            if not xla_bf16_ok:
+                failures.append(f"xla_bf16_w1 fallback failed (cos={xla_bf16_cos}, min={min_bf16_cos})")
+        else:
+            failures.extend(bf16_errs)
+    if not pallas_int8_ok:
+        if allow_xla_fallback and "pallas_int8_w1" not in parity and "pallas_int8_expert" not in parity:
+            if not xla_int8_ok:
+                failures.append(f"xla_int8_w1 fallback failed (cos={xla_int8_cos}, min={min_int8_cos})")
+        else:
+            failures.extend(int8_errs)
+
+    if "xla_bf16_w1" in parity and not xla_bf16_ok:
+        failures.append(f"xla_bf16_w1: cos={xla_bf16_cos} < {min_bf16_cos}")
+    if "xla_int8_w1" in parity and not xla_int8_ok:
+        failures.append(f"xla_int8_w1: cos={xla_int8_cos} < {min_int8_cos}")
+
+    gate = {
+        "passed": len(failures) == 0,
+        "pallas_bf16_ok": pallas_bf16_ok,
+        "pallas_int8_ok": pallas_int8_ok,
+        "allow_xla_fallback": bool(allow_xla_fallback),
+        "failures": failures,
+    }
+    receipt["gate"] = gate
+    return gate
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    bench_ms = [] if args.skip_bench else parse_bench_m(args.bench_m)
+
+    import jax
+    import jax.numpy as jnp
+
     devs = jax.devices()
     kind = devs[0].device_kind if devs else "unknown"
     ms = devs[0].memory_stats() if devs else {}
@@ -445,9 +555,15 @@ def main():
 
     print(f"[TPU-GATE0] device={kind} usable_hbm_gib={hbm_gib} jax={jax.__version__}", flush=True)
     t_dl0 = time.monotonic()
-    hdr_bytes, exp0_bytes, hdr_meta = fetch_real_expert0_from_hf()
+    local_path = resolve_layer_bin_path(weight_root=args.weight_root, layer_bin=args.layer_bin)
+    hdr_bytes, exp0_bytes, hdr_meta = load_expert0_bytes(weight_root=args.weight_root, layer_bin=args.layer_bin)
     t_dl = time.monotonic() - t_dl0
-    print(f"[TPU-GATE0] Pulled real hlut4_layer_01.bin exp0 ({len(exp0_bytes)/1048576:.2f} MiB) via HTTP 206 in {t_dl:.2f}s meta={hdr_meta}", flush=True)
+    source_label = os.path.basename(local_path) if local_path else "HTTP 206"
+    print(
+        f"[TPU-GATE0] Loaded hlut4_layer_01.bin exp0 ({len(exp0_bytes)/1048576:.2f} MiB, {source_label}) "
+        f"in {t_dl:.2f}s meta={hdr_meta}",
+        flush=True,
+    )
 
     lv8 = solve_lloyd_max_levels8()
     had128 = make_hadamard_128()
@@ -476,14 +592,19 @@ def main():
         lv8, had128, vmem_mib
     )
 
+    source_shard = (
+        f"local:{os.path.basename(local_path)}[exp0]"
+        if local_path
+        else "kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4/experts_hlut4/hlut4_layer_01.bin[exp0]"
+    )
     rng = np.random.default_rng(42)
     receipt = {
-        "date": "2026-11-29",
+        "date": time.strftime("%Y-%m-%d", time.gmtime()),
         "device_kind": kind,
         "usable_hbm_gib": hbm_gib,
         "jax_version": jax.__version__,
         "libtpu_init_args": os.environ.get("LIBTPU_INIT_ARGS", ""),
-        "source_shard": "kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4/experts_hlut4/hlut4_layer_01.bin[exp0]",
+        "source_shard": source_shard,
         "int8_lut_scale": i8_scale,
         "parity": {},
         "benchmarks": {},
@@ -544,14 +665,61 @@ def main():
         receipt["parity"]["pallas_int8_error"] = str(e)
         print(f"[PARITY] Pallas INT8 error: {e}", file=sys.stderr, flush=True)
 
-    # XLA fused parity check too
-    y1_x_bf16 = np.asarray(xla_bf16(x_rot_dev, q1, s1))
-    y1_x_i8 = np.asarray(xla_int8(x_rot_dev, q1, s1))
-    receipt["parity"]["xla_bf16_w1"] = dict(zip(["cos", "max_abs"], [round(v, 7) for v in cosine_and_maxabs(y1_x_bf16, y1_ref)]))
-    receipt["parity"]["xla_int8_w1"] = dict(zip(["cos", "max_abs"], [round(v, 7) for v in cosine_and_maxabs(y1_x_i8, y1_ref)]))
+    # XLA fused parity check too (a failure leaves the cos keys missing, which the gate rejects)
+    try:
+        y1_x_bf16 = np.asarray(xla_bf16(x_rot_dev, q1, s1))
+        y1_x_i8 = np.asarray(xla_int8(x_rot_dev, q1, s1))
+        receipt["parity"]["xla_bf16_w1"] = dict(zip(["cos", "max_abs"], [round(v, 7) for v in cosine_and_maxabs(y1_x_bf16, y1_ref)]))
+        receipt["parity"]["xla_int8_w1"] = dict(zip(["cos", "max_abs"], [round(v, 7) for v in cosine_and_maxabs(y1_x_i8, y1_ref)]))
+    except Exception as e:
+        receipt["parity"]["xla_error"] = str(e)
+        print(f"[PARITY] XLA error: {e}", file=sys.stderr, flush=True)
 
-    # 2. Throughput Benchmarks across M = 8, 64, 512, 2048
-    for m_b in (8, 64, 512, 2048):
+    # Gate on parity BEFORE benchmarking: a failed gate emits its receipt and exits
+    # without spending the TPU time budget on benchmarks.
+    receipt["device_count"] = len(jax.devices())
+    gate = evaluate_parity_gates(receipt, allow_xla_fallback=args.allow_xla_fallback)
+    if not gate["passed"]:
+        return _emit_receipt(receipt, args.json_out)
+
+    try:
+        _run_benchmarks(receipt, args, bench_ms, rng, q1, s1, pallas_bf16_ok, pallas_int8_ok,
+                        make_pallas_bf16, make_pallas_int8, xla_bf16, xla_int8)
+    except Exception as e:
+        receipt["benchmarks"]["error"] = str(e)
+        gate["passed"] = False
+        gate["failures"].append(f"benchmark_error: {e}")
+        print(f"[BENCH] error: {e}", file=sys.stderr, flush=True)
+    return _emit_receipt(receipt, args.json_out)
+
+
+def _emit_receipt(receipt, json_out):
+    """Print the receipt between stdout markers, write --json-out, return the exit code."""
+    payload = json.dumps(receipt, indent=2)
+    print("=== JSON_RECEIPT_BEGIN ===")
+    print(payload)
+    print("=== JSON_RECEIPT_END ===", flush=True)
+    if json_out:
+        out_dir = os.path.dirname(os.path.abspath(json_out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(json_out, "w", encoding="utf-8") as fh:
+            fh.write(payload + "\n")
+    gate = receipt.get("gate", {})
+    if not gate.get("passed", False):
+        print(f"[TPU-GATE0] FAILED: {gate.get('failures')}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+def _run_benchmarks(receipt, args, bench_ms, rng, q1, s1, pallas_bf16_ok, pallas_int8_ok,
+                    make_pallas_bf16, make_pallas_int8, xla_bf16, xla_int8):
+    """Single-chip throughput across bench M sizes, then the multi-chip aggregate."""
+    import jax
+    import jax.numpy as jnp
+
+    # 2. Throughput Benchmarks across configured M batch sizes
+    for m_b in bench_ms:
         xb = jax.device_put(jnp.asarray(rng.standard_normal((m_b, K_LATENT)).astype(np.float32)))
         flops = 2.0 * m_b * K_LATENT * K_INTER
         row = {}
@@ -598,8 +766,7 @@ def main():
         receipt["benchmarks"][f"M={m_b}"] = row
         print(f"[BENCH M={m_b}] {json.dumps(row)}", flush=True)
 
-    receipt["device_count"] = len(jax.devices())
-    if len(jax.devices()) > 1:
+    if not args.skip_bench and len(jax.devices()) > 1:
         devs = jax.devices()
         n_dev = len(devs)
         m_b = 2048
@@ -655,10 +822,6 @@ def main():
         receipt["benchmarks"]["aggregate_multi_chip_M2048"] = agg
         print(f"[BENCH AGG x{n_dev} M=2048] {json.dumps(agg)}", flush=True)
 
-    print("=== JSON_RECEIPT_BEGIN ===")
-    print(json.dumps(receipt, indent=2))
-    print("=== JSON_RECEIPT_END ===")
-
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

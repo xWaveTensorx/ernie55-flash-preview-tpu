@@ -542,219 +542,33 @@ def hlut4_expert_forward_tpu(x, tiles, signs_in, signs_inter,
 
 
 # ---------------------------------------------------------------------------
-# Pallas TPU kernels (v6e-1 128 MiB and v5e-1 16 MiB safe tiling)
+# Deprecated Pallas/XLA TPU matmul stubs (Option 2B)
 # ---------------------------------------------------------------------------
-def _pallas_modules():
-    import jax
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-
-    return jax, pl, pltpu
-
-
-def block_shape(m: int, n: int, k: int, vmem_mib: int) -> Tuple[int, int, int]:
-    """(8, 128)-VREG-aligned tiling that fits both 16 MiB (v5e-1) and 128 MiB (v6e-1)."""
-    m_blk = min(512, max(64, ((m + 63) // 64) * 64))
-    n_blk = min(512, max(64, ((n + 63) // 64) * 64))
-    k_blk = 512 if vmem_mib >= 64 else 256
-    return int(m_blk), int(n_blk), int(k_blk)
+_DEPRECATED_TPU_MSG = (
+    "Deprecated: use tools/tpu_pallas_gate0_bench.py or tpu/ernie55_tpu_v6e8_all_hbm.py"
+)
 
 
 def pack_q_u32(q_nib4):
-    """``[..., K, 128]`` uint32 nibble words -> ``[..., K//8, N]`` uint32 (8 keys/word)."""
-    import jax.numpy as jnp
-
-    lead = q_nib4.shape[:-2]
-    nt, kt = int(q_nib4.shape[-2]), int(q_nib4.shape[-1])
-    q = q_nib4.reshape(*lead, nt, kt, 32, 4)          # [..., nt, kt, 32, 4] u32
-    q = q.transpose(*range(len(lead)), -3, -1, -2)    # -> [..., nt, 4, kt, 32]
-    q = q.reshape(*lead, nt, 4 * kt, 32)              # [..., nt, K/8, 32] (8 keys/word)
-    return q
-
-
-def unpack_lut16_branchless(nib, lut):
-    """Branchless 8-op symmetric Lloyd-Max VPU unpacker.
-
-    ``nib`` is the 4-bit index (0..15, bit 3 = sign). The 16-entry table is
-    ``+/-`` the 8 positive centroids, so 7 balanced selects pick the magnitude
-    and 1 sign flip completes the 8-op expansion (no gather, no LUT memory).
-    """
-    import jax.numpy as jnp
-
-    mag = nib & 0x7
-    v = lut[0]
-    v = jnp.where(mag == 1, lut[1], v)
-    v = jnp.where(mag == 2, lut[2], v)
-    v = jnp.where(mag == 3, lut[3], v)
-    v = jnp.where(mag == 4, lut[4], v)
-    v = jnp.where(mag == 5, lut[5], v)
-    v = jnp.where(mag == 6, lut[6], v)
-    v = jnp.where(mag == 7, lut[7], v)          # 7 selects
-    return jnp.where((nib & 0x8) != 0, -v, v)   # 1 sign flip -> 8 ops total
-
-
-def _unpack_block_bf16(tile_ref, lut_ref, n_blk: int, k_blk: int):
-    """Unpack a ``[n_blk/32, k_blk/32]`` HLUT4 tile block to BF16 inside VMEM."""
-    import jax.numpy as jnp
-
-    nt = n_blk // kTileDim
-    kt = k_blk // kTileDim
-    q = tile_ref["q_nib4"]           # [nt, kt, 128] uint32
-    sc = tile_ref["scales_f16"]      # [nt, kt, 8] uint16
-    cols = jnp.arange(kTileDim)
-    word = (cols // 8)[None, :]
-    shift = ((cols % 8) * 4).astype(jnp.uint32)[None, :]
-    nib = (q[..., word] >> shift) & 0xF
-    vals = unpack_lut16_branchless(nib, lut_ref)     # [nt, kt, 32] f32
-    scale = sc[..., jnp.arange(kTileDim) >> 2].astype(jnp.float32)
-    return (vals * scale).astype(jnp.bfloat16).reshape(nt * kTileDim, kt * kTileDim)
-
-
-def _unpack_block_int8(tile_ref, lut8_ref, n_blk: int, k_blk: int):
-    """Unpack a tile block to int8 inside VMEM (16-entry codebook, hi/lo pair)."""
-    import jax.numpy as jnp
-
-    nt = n_blk // kTileDim
-    kt = k_blk // kTileDim
-    q = tile_ref["q_nib4"]
-    cols = jnp.arange(kTileDim)
-    word = (cols // 8)[None, :]
-    shift = ((cols % 8) * 4).astype(jnp.uint32)[None, :]
-    nib = (q[..., word] >> shift) & 0xF
-    code = lut8_ref[nib & 0x7] * jnp.where((nib & 0x8) != 0, -1.0, 1.0)
-    hi = jnp.clip(jnp.round(code / 127.0), -127.0, 127.0).astype(jnp.int8)
-    lo = jnp.clip(jnp.round(code - hi.astype(jnp.float32) * 127.0), -127.0, 127.0).astype(jnp.int8)
-    return hi.reshape(nt * kTileDim, kt * kTileDim), lo.reshape(nt * kTileDim, kt * kTileDim)
+    """Deprecated stub: use tools/tpu_pallas_gate0_bench.py:unpack_raw_proj_to_vreg_layout."""
+    raise NotImplementedError(_DEPRECATED_TPU_MSG)
 
 
 def pallas_hlut4_matmul_bf16(x, tiles, lut16, m: int, n: int, k: int,
                              vmem_mib: int = 128, out_dtype=None):
-    """Mode A Pallas kernel: HLUT4 x BF16 activations -> FP32 MXU accumulate."""
-    jax, pl, pltpu = _pallas_modules()
-    import jax.numpy as jnp
-
-    if out_dtype is None:
-        out_dtype = jnp.float32
-    m_blk, n_blk, k_blk = block_shape(m, n, k, vmem_mib)
-    grid = (m // m_blk, n // n_blk, k // k_blk)
-
-    def kernel(x_ref, tiles_ref, lut_ref, o_ref):
-        def body(m_i, n_i, k_i, carry):
-            xb = pl.load(x_ref, (pl.ds(m_i * m_blk, m_blk), pl.ds(k_i * k_blk, k_blk)))
-            tb = pl.load(
-                tiles_ref,
-                (pl.ds(n_i * (n_blk // kTileDim), n_blk // kTileDim),
-                 pl.ds(k_i * (k_blk // kTileDim), k_blk // kTileDim)),
-            )
-            w = _unpack_block_bf16(tb, lut_ref, n_blk, k_blk)
-            acc = jax.lax.dot_general(
-                xb, w.T, (((1,), (1,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            )
-            return carry + acc
-
-        init = jnp.zeros((m_blk, n_blk), dtype=jnp.float32)
-        res = jax.lax.fori_loop(0, grid[2], lambda i, c: body(0, 0, i, c), init)
-        o_ref[...] = res.astype(out_dtype)
-
-    return pl.pallas_call(
-        kernel,
-        grid=grid,
-        in_specs=[
-            pl.BlockSpec((m_blk, k_blk), lambda i, j, l: (i, l)),
-            pl.BlockSpec((n_blk // kTileDim, k_blk // kTileDim, kTileBytes),
-                         lambda i, j, l: (j, l)),
-            pl.BlockSpec(memory_space=pltpu.MemorySpace.SCALAR),
-        ],
-        out_specs=pl.BlockSpec((m_blk, n_blk), lambda i, j, l: (i, j)),
-        out_shape=jax.ShapeDtypeStruct((m, n), out_dtype),
-        scratch_shapes=[pltpu.VMEM((m_blk, n_blk), jnp.float32)],
-        dimension_semantics=("parallel", "parallel", "arbitrary"),
-    )(x, tiles, jnp.asarray(lut16, dtype=jnp.bfloat16))
+    """Deprecated Mode A Pallas kernel stub."""
+    raise NotImplementedError(_DEPRECATED_TPU_MSG)
 
 
 def pallas_hlut4_matmul_int8(x, tiles, int8_lut, int8_scale: float, m: int, n: int, k: int,
                              vmem_mib: int = 128, out_dtype=None):
-    """Mode B Pallas kernel: native int8 x int8 -> int32 MXU, VPU rescale."""
-    jax, pl, pltpu = _pallas_modules()
-    import jax.numpy as jnp
-
-    if out_dtype is None:
-        out_dtype = jnp.float32
-    m_blk, n_blk, k_blk = block_shape(m, n, k, vmem_mib)
-    grid = (m // m_blk, n // n_blk, k // k_blk)
-
-    def kernel(x_ref, tiles_ref, lut_ref, o_ref):
-        def body(m_i, n_i, k_i, carry):
-            xb = pl.load(x_ref, (pl.ds(m_i * m_blk, m_blk), pl.ds(k_i * k_blk, k_blk)))
-            amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
-            xs = jnp.where(amax > 1e-30, amax / 127.0, 1.0)
-            xq = jnp.clip(jnp.round(xb / xs), -127.0, 127.0).astype(jnp.int8)
-            tb = pl.load(
-                tiles_ref,
-                (pl.ds(n_i * (n_blk // kTileDim), n_blk // kTileDim),
-                 pl.ds(k_i * (k_blk // kTileDim), k_blk // kTileDim)),
-            )
-            w_hi, w_lo = _unpack_block_int8(tb, lut_ref, n_blk, k_blk)
-            acc_hi = jax.lax.dot_general(
-                xq, w_hi.T, (((1,), (1,)), ((), ())),
-                preferred_element_type=jnp.int32,
-            ).astype(jnp.float32)
-            acc_lo = jax.lax.dot_general(
-                xq, w_lo.T, (((1,), (1,)), ((), ())),
-                preferred_element_type=jnp.int32,
-            ).astype(jnp.float32)
-            # sc_rel = sc / sc_max is folded back into the absolute per-row scale.
-            sc = tb["scales_f16"][:, jnp.arange(kTileDim) >> 2].astype(jnp.float32)
-            sc = sc.reshape(n_blk, k_blk // kTileDim)
-            sc_max = jnp.max(sc, axis=-1, keepdims=True)
-            sc_rel = jnp.where(sc_max > 1e-30, sc / sc_max, 1.0)
-            row_scale = (sc_max * sc_rel).reshape(n_blk)
-            return carry + (acc_hi * 127.0 + acc_lo) * (xs * row_scale[None, :])
-
-        init = jnp.zeros((m_blk, n_blk), dtype=jnp.float32)
-        res = jax.lax.fori_loop(0, grid[2], lambda i, c: body(0, 0, i, c), init)
-        o_ref[...] = (res * jnp.asarray(int8_scale, dtype=jnp.float32)).astype(out_dtype)
-
-    return pl.pallas_call(
-        kernel,
-        grid=grid,
-        in_specs=[
-            pl.BlockSpec((m_blk, k_blk), lambda i, j, l: (i, l)),
-            pl.BlockSpec((n_blk // kTileDim, k_blk // kTileDim, kTileBytes),
-                         lambda i, j, l: (j, l)),
-            pl.BlockSpec(memory_space=pltpu.MemorySpace.SCALAR),
-        ],
-        out_specs=pl.BlockSpec((m_blk, n_blk), lambda i, j, l: (i, j)),
-        out_shape=jax.ShapeDtypeStruct((m, n), out_dtype),
-        scratch_shapes=[pltpu.VMEM((m_blk, n_blk), jnp.float32)],
-        dimension_semantics=("parallel", "parallel", "arbitrary"),
-    )(x, tiles, jnp.asarray(int8_lut, dtype=jnp.float32))
+    """Deprecated Mode B Pallas kernel stub."""
+    raise NotImplementedError(_DEPRECATED_TPU_MSG)
 
 
 def jit_hlut4_matmul_xla(x, tiles, lut16, m: int, n: int, k: int, mxu_mode: str = "bf16"):
-    """Pure JAX/XLA fused fallback (no Pallas) for Mosaic edge-case diagnosis."""
-    jax, _, _ = _pallas_modules()
-    import jax.numpy as jnp
-
-    lut = jnp.asarray(lut16, dtype=jnp.bfloat16 if mxu_mode == "bf16" else jnp.int8)
-    if mxu_mode == "int8":
-        _, s = int8_lut_from_levels(np.asarray(lut16, dtype=np.float32))
-    nt, kt = n // kTileDim, k // kTileDim
-    q = tiles["q_nib4"]
-    cols = jnp.arange(kTileDim)
-    word = (cols // 8)[None, :]
-    shift = ((cols % 8) * 4).astype(jnp.uint32)[None, :]
-    nib = (q[..., word] >> shift) & 0xF
-    if mxu_mode == "int8":
-        w = lut[nib].reshape(nt * kTileDim, kt * kTileDim)
-        amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
-        xs = jnp.where(amax > 1e-30, amax / 127.0, 1.0)
-        xq = jnp.clip(jnp.round(x / xs), -127.0, 127.0).astype(jnp.int8)
-        acc = jnp.dot(xq, w.T, preferred_element_type=jnp.int32)
-        return (acc.astype(jnp.float32) * xs) * jnp.asarray(s, dtype=jnp.float32)
-    w = lut[nib].reshape(nt * kTileDim, kt * kTileDim)
-    return jnp.dot(x, w.T, preferred_element_type=jnp.float32)
+    """Deprecated JAX/XLA matmul stub."""
+    raise NotImplementedError(_DEPRECATED_TPU_MSG)
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +691,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", default="")
     ap.add_argument("--skip-bench", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.backend in ("pallas", "xla"):
+        print(
+            f"[DEPRECATED] --backend {args.backend} in ernie55_pallas_v6e.py is deprecated; "
+            "use tools/tpu_pallas_gate0_bench.py or tpu/ernie55_tpu_v6e8_all_hbm.py.",
+            file=sys.stderr,
+        )
+        return 2
 
     tpu = detect_tpu()
     vmem = int(tpu.get("vmem_mib") or (128 if tpu.get("gen") == "v6e" else 16))

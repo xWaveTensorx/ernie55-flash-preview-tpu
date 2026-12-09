@@ -101,6 +101,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+if [[ "$PARITY_MODE" == "1" ]]; then
+  if [[ -z "$OVERLAY_TARBALL" || ! -f "$OVERLAY_TARBALL" ]]; then
+    echo "[PREFLIGHT] PARITY_MODE=1 requires OVERLAY_TARBALL containing ernie55_cpu_ref_logits.npz" >&2
+    exit 1
+  fi
+  # Read the full listing first: `tar | grep -q` can SIGPIPE tar under pipefail
+  # and falsely reject a valid overlay.
+  overlay_listing="$(tar -tzf "$OVERLAY_TARBALL" 2>/dev/null)" || overlay_listing=""
+  if ! grep -Eq '^(\./)?ernie55_cpu_ref_logits\.npz$' <<<"$overlay_listing"; then
+    echo "[PREFLIGHT] OVERLAY_TARBALL ($OVERLAY_TARBALL) must contain ernie55_cpu_ref_logits.npz at archive root" >&2
+    exit 1
+  fi
+fi
+
 echo "[PREFLIGHT] Verifying zero leftover ernie55 queued resources..."
 for z in "${ZONES[@]}"; do
   existing=$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud compute tpus queued-resources list \
@@ -328,7 +342,7 @@ if [[ "$PARITY_MODE" == "1" ]]; then
   "$PY_BIN" -u tpu/ernie55_tpu_v6e8_all_hbm.py --weight-root /dev/shm/weights_hlut4 --parity-only --moe-mode bf16 --prompt "Explain ERNIE 5.5 Flash Preview on TPU v6e-8." --max-new-tokens 64 --max-seq 4096 --compare-logits /tmp/ernie55_tpu/ernie55_cpu_ref_logits.npz --dump-logits artifacts/tpu_v6e8_bf16_logits.npz --json-out artifacts/gate_tpu_v6e8_prompt_receipt.json | tee artifacts/prompt_bf16_stdout.log
   "$PY_BIN" -u tpu/ernie55_tpu_v6e8_all_hbm.py --weight-root /dev/shm/weights_hlut4 --parity-only --moe-mode int8 --prompt "Explain ERNIE 5.5 Flash Preview on TPU v6e-8." --max-new-tokens 64 --max-seq 4096 --compare-logits /tmp/ernie55_tpu/ernie55_cpu_ref_logits.npz --dump-logits artifacts/tpu_v6e8_int8_logits.npz --json-out artifacts/gate_tpu_v6e8_prompt_int8_receipt.json | tee artifacts/prompt_int8_stdout.log
 else
-  "$PY_BIN" -u tools/tpu_pallas_gate0_bench.py | tee artifacts/gate0_tpu_v6e8_stdout.log
+  "$PY_BIN" -u tools/tpu_pallas_gate0_bench.py --weight-root /dev/shm/weights_hlut4 --json-out artifacts/gate0_tpu_v6e8_pallas_vmem_receipt.json | tee artifacts/gate0_tpu_v6e8_stdout.log
   "$PY_BIN" -u tpu/ernie55_tpu_v6e8_all_hbm.py --weight-root /dev/shm/weights_hlut4 --prefill-m 2048 --decode-steps 32 --json-out artifacts/gate_tpu_v6e8_all_hbm_receipt.json | tee artifacts/all_hbm_stdout.log
   "$PY_BIN" -u tpu/ernie55_tpu_v6e8_all_hbm.py --weight-root /dev/shm/weights_hlut4 --moe-mode bf16 --prompt "Explain ERNIE 5.5 Flash Preview on TPU v6e-8." --max-new-tokens 32 --max-seq 4096 --json-out artifacts/gate_tpu_v6e8_prompt_receipt.json | tee artifacts/prompt_stdout.log
 fi
@@ -350,6 +364,18 @@ if [[ "$PARITY_MODE" == "1" ]]; then
     fi
   done
 else
+  if [[ ! -s "$OUT_DIR/gate0_tpu_v6e8_pallas_vmem_receipt.json" ]]; then
+    echo "[SMOKE] Missing or empty gate0_tpu_v6e8_pallas_vmem_receipt.json in $OUT_DIR" >&2
+    exit 1
+  fi
+  python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    receipt = json.load(fh)
+gate = receipt.get("gate", {})
+if not gate.get("passed", False):
+    raise SystemExit(f"[SMOKE] Gate-0 parity gate failed: {gate}")
+' "$OUT_DIR/gate0_tpu_v6e8_pallas_vmem_receipt.json"
   if [[ ! -s "$OUT_DIR/gate_tpu_v6e8_all_hbm_receipt.json" ]]; then
     echo "[SMOKE] Missing or empty gate_tpu_v6e8_all_hbm_receipt.json in $OUT_DIR" >&2
     exit 1

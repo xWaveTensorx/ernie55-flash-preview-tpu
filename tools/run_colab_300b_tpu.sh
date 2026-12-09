@@ -79,7 +79,6 @@ PYEOF
 colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/include/ernie55_json.hpp" /content/ernie55_tpu/include/ernie55_json.hpp
 colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/tools/ernie55_hf_pull.cpp" /content/ernie55_tpu/ernie55_hf_pull.cpp
 colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/tpu/ernie55_cpu_avx512_hlut4.cpp" /content/ernie55_tpu/ernie55_cpu_avx512_hlut4.cpp
-colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/tpu/ernie55_pallas_v6e.py" /content/ernie55_tpu/ernie55_pallas_v6e.py
 colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/tpu/ernie55_tpu_fe.py" /content/ernie55_tpu/ernie55_tpu_fe.py
 colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/tpu/ernie55_tpu_300b_bench.py" /content/ernie55_tpu/ernie55_tpu_300b_bench.py
 colab "${CFG_ARGS[@]}" upload -s "$SESS" "$ROOT/tools/tpu_pallas_gate0_bench.py" /content/ernie55_tpu/tpu_pallas_gate0_bench.py
@@ -157,7 +156,7 @@ dt = time.monotonic() - t0
 du = shutil.disk_usage("/content")
 cache_exists = os.path.exists(os.path.expanduser("~/.cache/huggingface"))
 pull_summary = {
-    "date": "2026-11-29",
+    "date": time.strftime("%Y-%m-%d", time.gmtime()),
     "pull_wall_s": round(dt, 2),
     "shm_ram_fast_path": shm_fast_path,
     "content_free_gib_after": round(du.free / (1024**3), 2),
@@ -179,12 +178,58 @@ run(["./test_cpu_hlut4", "/content/weights_hlut4/experts_hlut4/hlut4_layer_01.bi
 PYEOF
 
 echo "[300B-DEPLOY] Phase 2: Running live TPU Gate-0 Pallas Mosaic VMEM + Full 300B 43-Layer End-to-End Benchmark..."
-cat <<'PYEOF' | colab "${CFG_ARGS[@]}" exec --timeout 1800 -s "$SESS"
-import json, os, subprocess, sys
+phase2_rc=0
+cat <<'PYEOF' | colab "${CFG_ARGS[@]}" exec --timeout 1800 -s "$SESS" || phase2_rc=$?
+import json, os, shutil, subprocess, sys
+
+def _ver_tuple(v):
+    parts = []
+    for tok in v.split(".")[:3]:
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        parts.append(int(digits or "0"))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+def _find_uv():
+    for cand in (shutil.which("uv"), os.path.expanduser("~/.local/bin/uv")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    subprocess.run(["bash", "-lc", "set -o pipefail; curl -LsSf https://astral.sh/uv/install.sh | sh"], check=True)
+    uv_path = os.path.expanduser("~/.local/bin/uv")
+    if not (os.path.isfile(uv_path) and os.access(uv_path, os.X_OK)):
+        raise RuntimeError(f"uv install reported success but {uv_path} is missing")
+    return uv_path
+
+py_bin = ""
+for cand in ("/tmp/jax_venv/bin/python", sys.executable):
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        try:
+            ver = subprocess.check_output(
+                [cand, "-c", "import jax; print(jax.__version__)"], text=True
+            ).strip()
+            if _ver_tuple(ver) >= (0, 11, 2):
+                py_bin = cand
+                print(f"[TPU-HOST] Using JAX {ver} from {py_bin}", flush=True)
+                break
+            print(f"[TPU-HOST] Found JAX {ver} (< 0.11.2) in {cand}; auto-provisioning /tmp/jax_venv...", flush=True)
+        except Exception:
+            pass
+
+if not py_bin:
+    uv_bin = _find_uv()
+    shutil.rmtree("/tmp/jax_venv", ignore_errors=True)
+    subprocess.run([uv_bin, "venv", "--python", "3.12", "/tmp/jax_venv"], check=True)
+    subprocess.run(
+        [uv_bin, "pip", "install", "--python", "/tmp/jax_venv/bin/python", "-q",
+         "jax[tpu]>=0.12.1", "-f", "https://storage.googleapis.com/jax-releases/libtpu_releases.html"],
+        check=True,
+    )
+    py_bin = "/tmp/jax_venv/bin/python"
 
 env = os.environ.copy()
 dev_kind = subprocess.check_output(
-    [sys.executable, "-c", "import jax; print(jax.devices()[0].device_kind)"], text=True
+    [py_bin, "-c", "import jax; print(jax.devices()[0].device_kind)"], text=True
 ).strip()
 print(f"[TPU-HOST] Detected device_kind={dev_kind}", flush=True)
 if "v6e" in dev_kind.lower():
@@ -194,18 +239,25 @@ if "v6e" in dev_kind.lower():
 
 # 1. Exact Gate-0 Pallas VMEM parity & throughput on real hlut4_layer_01.bin
 p_g0 = subprocess.run(
-    [sys.executable, "/content/ernie55_tpu/tpu_pallas_gate0_bench.py"],
-    env=env, text=True, capture_output=True, check=True,
+    [py_bin, "/content/ernie55_tpu/tpu_pallas_gate0_bench.py",
+     "--layer-bin", "/content/weights_hlut4/experts_hlut4/hlut4_layer_01.bin",
+     "--json-out", "/content/gate0_pallas_clean.json"],
+    env=env, text=True, capture_output=True, check=False,
 )
-print(p_g0.stdout, flush=True)
-lines = p_g0.stdout.splitlines()
-b0 = lines.index("=== JSON_RECEIPT_BEGIN ===") + 1
-b1 = lines.index("=== JSON_RECEIPT_END ===")
-open("/content/gate0_pallas_clean.json", "w").write("\n".join(lines[b0:b1]) + "\n")
+if p_g0.stdout:
+    print(p_g0.stdout, flush=True)
+if p_g0.stderr:
+    print(p_g0.stderr, file=sys.stderr, flush=True)
+if p_g0.returncode != 0:
+    raise RuntimeError(f"tpu_pallas_gate0_bench.py failed rc={p_g0.returncode}")
+with open("/content/gate0_pallas_clean.json", "r", encoding="utf-8") as fh:
+    g0_receipt = json.load(fh)
+if not g0_receipt.get("gate", {}).get("passed", False):
+    raise RuntimeError(f"Gate-0 parity gate failed: {g0_receipt.get('gate')}")
 
 # 2. Full 43-layer 300B real-weight prefill + greedy decode + /dev/shm .kvblk benchmark
 p_300b = subprocess.Popen(
-    [sys.executable, "-u", "/content/ernie55_tpu/ernie55_tpu_300b_bench.py",
+    [py_bin, "-u", "/content/ernie55_tpu/ernie55_tpu_300b_bench.py",
      "--weight-root", "/content/weights_hlut4",
      "--cpu-so", "/content/ernie55_tpu/libernie55_cpu_avx512_hlut4.so",
      "--prefill-m", "2048",
@@ -222,6 +274,14 @@ if rc_300b != 0:
     raise RuntimeError(f"ernie55_tpu_300b_bench.py failed rc={rc_300b}")
 PYEOF
 
+if (( phase2_rc != 0 )); then
+  # Bring back the Gate-0 receipt (written by --json-out even on failure) before exiting.
+  mkdir -p "$ROOT/artifacts"
+  colab "${CFG_ARGS[@]}" download -s "$SESS" /content/gate0_pallas_clean.json "$ROOT/artifacts/gate0_${OUT_PREFIX}_pallas_receipt.json" || true
+  echo "[300B-DEPLOY] Phase 2 failed rc=$phase2_rc (Gate-0 receipt downloaded if present)" >&2
+  exit "$phase2_rc"
+fi
+
 echo "[300B-DEPLOY] Phase 3: Downloading sanitized JSON receipts..."
 mkdir -p "$ROOT/artifacts"
 colab "${CFG_ARGS[@]}" download -s "$SESS" /content/hf_pull_clean_receipt.json "$ROOT/artifacts/${OUT_PREFIX}_hf_pull_receipt.json"
@@ -232,7 +292,5 @@ if [[ "$OUT_PREFIX" == "tpu_v6e1" ]]; then
 fi
 
 echo "[300B-DEPLOY] Running C++17 Zero-PII & Zero-Account-Linkage Verifier..."
-if [[ -x "$ROOT/tools/tpu_sanitize_verifier" ]]; then
-  "$ROOT/tools/tpu_sanitize_verifier" "$ROOT"
-fi
+make -C "$ROOT" verify-sanitize
 echo "[300B-DEPLOY] COMPLETE for mode=$MODE."
